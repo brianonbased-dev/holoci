@@ -1,0 +1,1 @@
+{"counts":{"failed":0,"passed":0,"skipped":0},"failed_ids":[],"recorded_at":"2026-01-01","repo":"owner/example-repo","source":"Example baseline — replace with a control run of your own repo: the failure set a gated run is compared against. A run is GREEN when it produces no failures beyond this set."}

@@ -1,0 +1,36 @@
+# HoloCI operational files — live state, ledgers, markers, caches.
+# These are an operator's working data and never belong in the tree.
+PAUSED.json
+state.json
+resurrect-state.json
+resurrect.log
+stall-alert.json
+pending-death.json
+cured-deaths.jsonl
+config.json
+config.*.json
+!config.example.json
+reports/
+runs/
+scratch/
+broker/call-ledger.jsonl
+broker/budget-state.json
+broker/quota-windows.json
+broker/etags.json
+broker/tripwire-alert.json
+broker/tripwire-approach.json
+broker/blob-cache/
+broker/broker.lock
+repair/failure-registry.json
+repair/*-state.json
+repair/repair-queue/
+repair/closed-repairs/
+mesh/agent-state.json
+mesh/shadow-state.json
+mesh/runs/
+mesh/runs-shadow/
+mesh/fault-suite-results/
+fault-suite-results/
+*.log
+__pycache__/
+.pytest_cache/

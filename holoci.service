@@ -1,0 +1,30 @@
+[Unit]
+Description=HoloCI — self-hosted report-only CI poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=@HOLOCI_DIR@
+# Pause gate first (2026-12-13): exit 3 while PAUSED.json stands in
+# any form, so systemd never starts the daemon under a marker; the
+# daemon also checks in-process before every poll and wire call.
+ExecStartPre=/usr/bin/python3 @HOLOCI_DIR@/github_pause_gate.py --marker @HOLOCI_DIR@/PAUSED.json --caller holoci.service
+ExecStart=/usr/bin/python3 @HOLOCI_DIR@/holoci.py --daemon --config @HOLOCI_DIR@/config.json
+RestartPreventExitStatus=3
+Restart=always
+RestartSec=30
+# Egress proxy: install.sh substitutes @PROXY_URL@ from the live shell
+# env at install time. The token is per-VM and is never recorded in
+# this durable copy.
+Environment=http_proxy=@PROXY_URL@
+Environment=https_proxy=@PROXY_URL@
+Environment=HTTP_PROXY=@PROXY_URL@
+Environment=HTTPS_PROXY=@PROXY_URL@
+Environment=ALL_PROXY=@PROXY_URL@
+Environment=all_proxy=@PROXY_URL@
+Environment=no_proxy=localhost,127.0.0.1,::1
+
+[Install]
+WantedBy=multi-user.target

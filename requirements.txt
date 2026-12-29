@@ -1,0 +1,5 @@
+# HoloCI's own dependencies. The daemon and the broker are
+# stdlib-only; the mesh store client needs psycopg, and the
+# test suites need pytest.
+pytest>=9
+psycopg[binary]>=3.2
