@@ -54,11 +54,14 @@ regardless, so a compute failure does not fake a silence —
 and a dead store takes both down together, which is the
 designed global read, never a verdict on the center alone.
 """
+import html
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import store  # noqa: E402
@@ -109,6 +112,194 @@ def _load_ring():
 
 
 OWN_PROJECT, VOICE_OF = _load_ring()
+
+
+# ------------------------------------------------------------------
+# THE FACE — a minimal read-only HTTP surface (added 2026-12-30 on
+# Joseph's word via Main: "wait until the center has a face").
+#
+# Two routes, GET only:
+#   GET /       the center's own latest center_board event,
+#               rendered as a plain HTML page a human can open.
+#               The board is fetched fresh per request on a
+#               short-lived store connection — the same read the
+#               loop itself makes (latest_event under this node's
+#               own identity). If no board exists yet, or the
+#               store read fails, / still answers 200 with a plain
+#               "board unavailable" page: the face being up is
+#               not the board being fresh; /health carries the
+#               liveness.
+#   GET /health plain liveness: this process is up, the node id,
+#               and the last completed compute round's time.
+# Unknown paths answer 404; non-GET methods answer 405.
+#
+# The face WRITES NOTHING: no store writes, no file writes, no
+# state of its own beyond the in-process LAST_ROUND_AT below. It
+# runs in a daemon thread beside the loop; if it fails to start
+# or later dies, the loop is unaffected — the loop never calls
+# into it, and its start is wrapped so it cannot raise into
+# main().
+# ------------------------------------------------------------------
+
+LAST_ROUND_AT: str | None = None  # set by main() after each
+# completed round; read by the face's /health. In-process only.
+
+FACE_TITLE = "HoloCI Center — board"
+
+
+def _esc(v) -> str:
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def _render_value(v) -> str:
+    """One payload value as safe HTML: scalars inline, nested
+    structures as nested lists. No field names are invented —
+    keys render exactly as the payload carries them."""
+    if isinstance(v, dict):
+        if not v:
+            return "<em>—</em>"
+        items = "".join(
+            f"<dt>{_esc(k)}</dt><dd>{_render_value(val)}</dd>"
+            for k, val in v.items())
+        return f"<dl>{items}</dl>"
+    if isinstance(v, list):
+        if not v:
+            return "<em>—</em>"
+        items = "".join(f"<li>{_render_value(x)}</li>" for x in v)
+        return f"<ul>{items}</ul>"
+    return _esc(v)
+
+
+def _render_board_page(ev: dict | None, note: str | None) -> str:
+    parts = [
+        "<!DOCTYPE html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        f"<title>{_esc(FACE_TITLE)}</title></head><body>",
+        f"<h1>{_esc(FACE_TITLE)}</h1>",
+        f"<p>Node: {_esc(NODE_ID)} · Own project: "
+        f"{_esc(OWN_PROJECT)}</p>",
+    ]
+    if ev is None:
+        parts.append(
+            "<p><strong>Board unavailable.</strong> "
+            + _esc(note or "No board is on record yet.")
+            + "</p>")
+        parts.append("</body></html>")
+        return "".join(parts)
+    at = ev.get("at")
+    parts.append(
+        "<p>Latest center_board event at: "
+        f"{_esc(at.isoformat() if hasattr(at, 'isoformat') else at)}"
+        "</p>")
+    parts.append(_render_value(ev.get("payload") or {}))
+    parts.append("</body></html>")
+    return "".join(parts)
+
+
+def _fetch_board() -> tuple[dict | None, str | None]:
+    """(event, None) on success; (None, reason-class) otherwise.
+    SELECT-only: store.connect + latest_event — the loop's own
+    read. The reason class names the failure kind only; no
+    connection internals ever reach the page."""
+    try:
+        conn = store.connect()
+    except Exception:
+        return None, "the store connection failed"
+    try:
+        ev = latest_event(conn, "center_board", NODE_ID)
+    except Exception:
+        return None, "the store read failed"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    if ev is None:
+        return None, "no board is on record yet"
+    return ev, None
+
+
+class _FaceHandler(BaseHTTPRequestHandler):
+    server_version = "holoci-center-face/1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # the face stays quiet;
+        pass                            # the loop's log is the record
+
+    def _send(self, code: int, body: str,
+              content_type: str) -> None:
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802 (handler API name)
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            self._send(200, json.dumps({
+                "status": "ok",
+                "node": NODE_ID,
+                "last_round_at": LAST_ROUND_AT,
+            }), "application/json")
+            return
+        if path == "/":
+            ev, note = _fetch_board()
+            self._send(200, _render_board_page(ev, note),
+                       "text/html; charset=utf-8")
+            return
+        self._send(404, "not found\n", "text/plain; charset=utf-8")
+
+    def _reject(self) -> None:
+        self._send(405, "method not allowed\n",
+                   "text/plain; charset=utf-8")
+
+    do_POST = _reject
+    do_PUT = _reject
+    do_DELETE = _reject
+    do_PATCH = _reject
+    do_HEAD = _reject
+    do_OPTIONS = _reject
+
+
+def _face_port() -> int:
+    raw = os.environ.get("PORT")
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            log(f"face: PORT={raw!r} is not a number; using 8080")
+    return 8080
+
+
+def _serve_face() -> None:
+    port = _face_port()
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _FaceHandler)
+    except Exception as e:
+        log(f"face: failed to start on port {port}: {e}; "
+            "the center loop is unaffected")
+        return
+    log(f"face: serving the board on port {port} "
+        "(GET / and GET /health; read-only)")
+    try:
+        server.serve_forever()
+    except Exception as e:
+        log(f"face: server stopped: {e}; "
+            "the center loop is unaffected")
+
+
+def start_face() -> None:
+    """Start the face thread. Never raises: a face that cannot
+    start must not take the center down with it."""
+    try:
+        threading.Thread(target=_serve_face, name="face",
+                         daemon=True).start()
+    except Exception as e:
+        log(f"face: could not start thread: {e}; "
+            "the center loop is unaffected")
 
 
 def log(msg: str) -> None:
@@ -436,8 +627,10 @@ def run_round() -> None:
 
 
 def main() -> None:
+    global LAST_ROUND_AT
     log(f"starting; node={NODE_ID} compute={COMPUTE_S}s "
         f"touch={TOUCH_S}s silence_bound={SILENCE_BOUND_S}s")
+    start_face()  # never raises; a dead face leaves the loop whole
     next_compute, next_touch = 0.0, 0.0
     while True:
         now = time.monotonic()
@@ -454,6 +647,8 @@ def main() -> None:
         if now >= next_compute:
             try:
                 run_round()
+                LAST_ROUND_AT = datetime.now(
+                    timezone.utc).isoformat()
             except Exception as e:
                 log(f"round failed (nothing filed): {e}")
             next_compute = now + COMPUTE_S
