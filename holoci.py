@@ -264,35 +264,73 @@ def _cached_blob(slug, sha):
 
 # ---------------------------------------------------------------- suites
 
-FAILED_RE = re.compile(r"^FAILED (.+?)(?: - .*)?$", re.M)
+FAILED_RE = re.compile(
+    r"^(?:FAILED|ERROR|SUBFAILED.*?(?= \S+::)) (.+?)(?: - .*)?$", re.M)
 SUMMARY_RE = re.compile(r"(\d+) (failed|passed|skipped|errors?|deselected)")
+# pytest's closing line ("3 passed, 1 skipped in 0.12s"). It is
+# printed only when a session runs to its end.
+CLOSING_RE = re.compile(
+    r"^(?:=+ )?(\d+ [a-z]+[^\n]*?) in \d[\d.]*s\b[^\n]*$", re.M)
+# Pinned on the command line so the tree under test cannot change
+# them from its own addopts: every failure and error is listed, the
+# closing line is printed, and the run never stops at the first
+# failure (a baseline failure would otherwise hide every later one).
+PYTEST_PINS = ["--verbosity=-1", "-rfE", "--maxfail=0", "--color=no",
+               "--tb=no", "-p", "no:cacheprovider"]
 
 
 def run_suite(suite, tree_dir, python, timeout):
-    """Run one pytest suite; return a result dict."""
-    cmd = [python, "-m", "pytest", *suite["paths"],
-           "-q", "--tb=no", "-p", "no:cacheprovider"]
+    """Run one pytest suite; return a result dict.
+
+    Exit code 0 alone is not a pass. A suite is ERROR (ungradeable,
+    with the reason in "note") when pytest did not finish, when no
+    test passed or failed, or when the listed failures do not account
+    for the counted ones. Setup and teardown errors and failed
+    subtests count as failures of their test.
+
+    Bound: the tests run in the same process as pytest, so code that
+    forges pytest's own output is outside what this can catch."""
+    cmd = [python, "-m", "pytest", *suite["paths"], *PYTEST_PINS]
     env = dict(os.environ, PYTHONPATH=str(tree_dir))
     try:
         p = subprocess.run(cmd, cwd=tree_dir, env=env, capture_output=True,
                            text=True, timeout=timeout)
-        out = p.stdout + p.stderr
         rc = p.returncode
     except subprocess.TimeoutExpired:
         return {"name": suite["name"], "status": "ERROR", "rc": None,
                 "failed_ids": [], "counts": {}, "note": f"timeout after {timeout}s"}
-    failed = sorted(set(m.group(1).strip() for m in FAILED_RE.finditer(out)))
+    listed = [m.group(1).strip() for m in FAILED_RE.finditer(p.stdout)]
+    failed = sorted(set(listed))
+    closing = CLOSING_RE.findall(p.stdout)
     counts = {}
-    for n, kind in SUMMARY_RE.findall(out):
+    for n, kind in SUMMARY_RE.findall(closing[-1] if closing else ""):
         counts[kind.rstrip("s")] = counts.get(kind.rstrip("s"), 0) + int(n)
+    n_bad = counts.get("failed", 0) + counts.get("error", 0)
+    note = ""
     if rc not in (0, 1):
-        status = "ERROR"
-    elif failed:
-        status = "FAIL"
-    else:
-        status = "PASS"
+        note = f"pytest exit code {rc}"
+    elif not closing:
+        note = "pytest ended before finishing its run"
+    elif not counts.get("passed", 0) and not n_bad:
+        note = "no test passed or failed"
+    elif len(listed) < n_bad or (rc == 1 and not failed):
+        note = (f"pytest exit code {rc} with {n_bad} failures counted "
+                f"but {len(listed)} listed")
+    status = "ERROR" if note else "FAIL" if failed else "PASS"
     return {"name": suite["name"], "status": status, "rc": rc,
-            "failed_ids": failed, "counts": counts, "note": ""}
+            "failed_ids": failed, "counts": counts, "note": note}
+
+
+def ungradeable_reasons(suites, registry, skipped_blobs):
+    """Every reason this run cannot be called green, whatever its
+    failure set says. Shared by the daemon and the mesh node so the
+    two cannot drift apart."""
+    out = [f"{s['name']}: {s['note']}" for s in suites
+           if s["status"] == "ERROR"]
+    out += registry.get("unverified", [])
+    out += [f"checkout: {p} is over the size limit and was left out"
+            for p in (skipped_blobs or []) if p.endswith(".py")]
+    return out
 
 
 # ---------------------------------------------------------------- verdict + filing
@@ -334,7 +372,7 @@ def post_status(cfg_repo, sha, verdict, description):
 
 def render_report(repo_name, sha, ref_label, verdict, suites, baseline,
                   new_failures, still_failing, no_longer_failing, run_dir,
-                  registry=None):
+                  registry=None, ungradeable=()):
     lines = [f"# HoloCI — {repo_name} — {verdict}",
              "",
              f"- sha: `{sha}`",
@@ -358,15 +396,17 @@ def render_report(repo_name, sha, ref_label, verdict, suites, baseline,
               f"Baseline failures still present: {len(still_failing)}; "
               f"no longer failing: {len(no_longer_failing)}.",
               ""]
+    if ungradeable:
+        lines += ["## Ungradeable", "",
+                  "This run cannot be called green:", ""]
+        lines += [f"- {r}" for r in ungradeable]
+        lines.append("")
     if new_failures:
         lines += ["## New failures (not in baseline)", ""]
         lines += [f"- `{f}`" for f in new_failures]
         lines.append("")
     else:
         lines += ["No failures beyond the recorded baseline.", ""]
-    for s in suites:
-        if s["status"] == "ERROR":
-            lines.append(f"Suite error — {s['name']}: {s['note']}")
     if registry is not None:
         lines += ["", "## Fix registry", ""]
         if registry.get("note"):
@@ -390,12 +430,15 @@ def render_report(repo_name, sha, ref_label, verdict, suites, baseline,
 # NAMED in the report — RED when the file carries a registered
 # invariant or its guard.
 
-def load_registry(slug):
+def load_registry(slug, branch="main"):
+    """The registry from the gated branch; {"entries": []} plus an
+    "absent" flag when the branch was read whole and carries none;
+    None when it could not be read (never the same thing as absent)."""
     # Read via the git blobs route, never the contents API: the
     # contents API serves cached copies of heavily-fetched paths
     # (a recorded operator finding, 2026-12-07), and a
     # stale registry read would grade against yesterday's invariants.
-    head = gh_or_none("GET", f"/repos/{slug}/git/ref/heads/main",
+    head = gh_or_none("GET", f"/repos/{slug}/git/ref/heads/{branch}",
                       conditional=True)
     if not head:
         return None
@@ -403,15 +446,16 @@ def load_registry(slug):
     if not tree_sha:
         return None
     tree = gh_or_none("GET", f"/repos/{slug}/git/trees/{tree_sha}?recursive=1")
-    if not tree:
+    if not tree or not isinstance(tree.get("tree"), list):
         return None
     blob_sha = None
-    for e in tree.get("tree", []):
+    for e in tree["tree"]:
         if e.get("path") == "ops/fix-registry.json" and e.get("type") == "blob":
             blob_sha = e.get("sha")
             break
     if not blob_sha:
-        return None
+        return None if tree.get("truncated") else {"entries": [],
+                                                   "absent": True}
     try:
         data = _cached_blob(slug, blob_sha)   # cache/broker, hash-verified
     except Exception as e:
@@ -419,17 +463,40 @@ def load_registry(slug):
             raise
         return None
     try:
-        return json.loads(data.decode())
+        reg = json.loads(data.decode())
     except Exception:
         return None
+    if not isinstance(reg, dict) or not isinstance(reg.get("entries"), list):
+        return None
+    return reg
+
+
+def _run_guard(python, target, run_dir):
+    """None when the guard ran and passed; else why it did not. A
+    guard that was skipped or cut short has guarded nothing."""
+    try:
+        r = run_suite({"name": "guard", "paths": [target]}, run_dir,
+                      python, 900)
+    except Exception as e:
+        return f"guard failed: {target} — {type(e).__name__}"
+    if r["status"] == "PASS":
+        return None
+    if r["status"] == "FAIL":
+        return f"guard failed: {target}"
+    return f"guard failed: {target} — {r['note']}"
 
 
 def registry_leg(cfg, cfg_repo, sha, ref_label, run_dir):
-    out = {"failures": [], "warnings": [], "note": "", "checked": 0}
-    reg = load_registry(cfg_repo["slug"])
+    out = {"failures": [], "warnings": [], "note": "", "checked": 0,
+           "unverified": []}
+    reg = load_registry(cfg_repo["slug"], cfg_repo["branch"])
     if reg is None:
-        out["note"] = "registry unreadable from main — leg unverified this run"
+        out["note"] = (f"registry unreadable from {cfg_repo['branch']} — "
+                       "leg unverified this run")
+        out["unverified"].append("fix registry: " + out["note"])
         return out
+    if reg.get("absent"):
+        out["note"] = f"no fix registry on {cfg_repo['branch']}"
     entries = reg.get("entries", [])
     out["checked"] = len(entries)
     python = cfg_repo["python"]
@@ -466,16 +533,9 @@ def registry_leg(cfg, cfg_repo, sha, ref_label, run_dir):
                 # the guard (a registered plain file with no ::target,
                 # where "unrunnable" turned every head registry-red
                 # from that landing, main included).
-                try:
-                    rc = subprocess.run(
-                        [python, "-m", "pytest", gpath, "-q"],
-                        cwd=run_dir, capture_output=True,
-                        timeout=900).returncode
-                except Exception:
-                    rc = 1
-                if rc != 0:
-                    out["failures"].append(
-                        f"registry:{e['id']} (guard failed: {guard})")
+                why = _run_guard(python, gpath, run_dir)
+                if why:
+                    out["failures"].append(f"registry:{e['id']} ({why})")
                 continue
             shape = {".mjs": "node:test", ".js": "node:test"}.get(f.suffix)
             if shape is None:
@@ -494,15 +554,9 @@ def registry_leg(cfg, cfg_repo, sha, ref_label, run_dir):
             out["failures"].append(
                 f"registry:{e['id']} (guard missing: {guard})")
             continue
-        try:
-            rc = subprocess.run(
-                [python, "-m", "pytest", f"{gpath}::{gname}", "-q"],
-                cwd=run_dir, capture_output=True, timeout=900).returncode
-        except Exception:
-            rc = 1
-        if rc != 0:
-            out["failures"].append(
-                f"registry:{e['id']} (guard failed: {guard})")
+        why = _run_guard(python, f"{gpath}::{gname}", run_dir)
+        if why:
+            out["failures"].append(f"registry:{e['id']} ({why})")
     m = re.match(r"PR #(\d+)", ref_label or "")
     if m:
         slug = cfg_repo["slug"]
@@ -512,17 +566,27 @@ def registry_leg(cfg, cfg_repo, sha, ref_label, run_dir):
         ref = gh_or_none("GET", f"/repos/{slug}/git/ref/heads/{cfg_repo['branch']}")
         if ref:
             main_sha = ref["object"]["sha"]
-        if pr and main_sha:
+        if not (pr and main_sha):
+            out["unverified"].append(
+                f"revert check: PR #{num} or the branch tip was unreadable")
+        else:
             base = pr["base"]["sha"]
             cmp_main = gh_or_none(
                 "GET", f"/repos/{slug}/compare/{base}...{main_sha}")
+            if cmp_main is None:
+                out["unverified"].append(
+                    "revert check: the branch comparison was unreadable")
             main_changed = {f["filename"]
                             for f in (cmp_main or {}).get("files", [])}
             page, pr_files_list = 1, []
             while True:
                 batch = gh_or_none(
                     "GET", f"/repos/{slug}/pulls/{num}/files"
-                           f"?per_page=100&page={page}") or []
+                           f"?per_page=100&page={page}")
+                if batch is None:
+                    out["unverified"].append(
+                        f"revert check: PR #{num}'s file list was unreadable")
+                    break
                 pr_files_list.extend(batch)
                 if len(batch) < 100:
                     break
@@ -558,13 +622,13 @@ def run_once(cfg, cfg_repo, sha, ref_label, state):
     new_failures = [f for f in all_failed if f not in baseline_ids]
     still = [f for f in all_failed if f in baseline_ids]
     gone = sorted(baseline_ids - set(all_failed))
-    errored = [s for s in suites if s["status"] == "ERROR"]
     reg = registry_leg(cfg, cfg_repo, sha, ref_label, run_dir)
     new_failures = new_failures + reg["failures"]
-    verdict = "RED" if (new_failures or errored) else "GREEN"
+    ungradeable = ungradeable_reasons(suites, reg, skipped)
+    verdict = "RED" if (new_failures or ungradeable) else "GREEN"
     report = render_report(name, sha, ref_label, verdict, suites, baseline,
                            new_failures, still, gone, str(run_dir),
-                           registry=reg)
+                           registry=reg, ungradeable=ungradeable)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     rname = f"{stamp}-{sha[:10]}-{verdict.lower()}.md"
     rdir = reports_dir(cfg, cfg_repo)
@@ -574,6 +638,9 @@ def run_once(cfg, cfg_repo, sha, ref_label, state):
         f"{s['name']} {s['counts'].get('passed', 0)}p/{len(s['failed_ids'])}f"
         for s in suites)
     desc = f"{verdict}: {summary}; {len(new_failures)} new vs baseline"
+    if ungradeable:   # ahead of the counts: the status is cut at 140
+        desc = (f"{verdict}: ungradeable ({ungradeable[0]}); "
+                f"{len(new_failures)} new vs baseline; {summary}")
     post_status(cfg_repo, sha, verdict, desc)
     rs = state.repo(name)
     rs["seen"][sha] = {"verdict": verdict, "ref": ref_label, "at": now_iso(),
@@ -583,7 +650,8 @@ def run_once(cfg, cfg_repo, sha, ref_label, state):
     rs["last_activity"] = rs["seen"][sha]["at"]
     state.save()
     return {"verdict": verdict, "report_path": rpath, "report_dir": str(rdir),
-            "new_failures": new_failures, "suites": suites,
+            "new_failures": new_failures, "ungradeable": ungradeable,
+            "suites": suites,
             "tree_files": n_files, "skipped_blobs": skipped}
 
 
