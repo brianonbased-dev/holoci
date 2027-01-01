@@ -64,6 +64,17 @@ def _counting_gh(method, path, payload=None, **kw):
 holoci.gh = _counting_gh
 
 
+def clean(conn):
+    """Remove the harness's own rows, so every run starts from the
+    same store: its work, and the discoverer lease its epochs count."""
+    with conn.transaction():
+        with conn.cursor() as cur:
+            for table in ("claims", "results", "work"):
+                cur.execute(f"DELETE FROM {table} WHERE repo=%s", [REPO])
+            cur.execute("DELETE FROM roles WHERE name='discoverer' "
+                        "OR name LIKE %s", [f"post:{REPO}:%"])
+
+
 def main():
     conn = store.connect()
     with conn.cursor() as cur:
@@ -71,7 +82,12 @@ def main():
         assert "shadow" in cur.fetchone()["db"], "shadow store only"
     cfg = json.loads((HOLOCI_DIR / "config.json").read_text())
     cfg["runs_dir"] = str(MESH_DIR / "runs-shadow")
+    # The agent claims work for the repo its config names, so the
+    # config must name the repo this harness enqueues under.
     cfg_repo = cfg["repos"][0]
+    cfg_repo["name"] = REPO
+    cfg["repos"] = [cfg_repo]
+    clean(conn)
     agent = node_agent.Agent(cfg, NODE, cfg["runs_dir"])
 
     # ------------------------------------------------ §8.3 store down
@@ -264,15 +280,7 @@ def main():
     # leave the shadow queue clean for the replay legs: remove the
     # harness's synthetic heads outright (they never existed on
     # GitHub; the replay works only on real recorded heads)
-    with conn.transaction():
-        with conn.cursor() as cur:
-            for sha in (sha_a, sha_b, sha_c, sha_d):
-                cur.execute("DELETE FROM work WHERE repo=%s AND sha=%s",
-                            [REPO, sha])
-                cur.execute("DELETE FROM results WHERE repo=%s AND sha=%s",
-                            [REPO, sha])
-                cur.execute("DELETE FROM roles WHERE name=%s",
-                            [f"post:{REPO}:{sha}"])
+    clean(conn)
     conn.close()
     failed = [r for r in RESULTS if not r[1]]
     print(f"\nharness: {len(RESULTS) - len(failed)}/{len(RESULTS)} PASS")
