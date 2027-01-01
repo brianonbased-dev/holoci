@@ -145,6 +145,8 @@ def clean_repos(conn):
                 cur.execute("DELETE FROM agreements WHERE repo=%s",
                             [repo])
                 cur.execute("DELETE FROM work WHERE repo=%s", [repo])
+                cur.execute("DELETE FROM events WHERE "
+                            "payload->>'repo'=%s", [repo])
                 cur.execute("DELETE FROM roles WHERE name LIKE %s",
                             [f"post:{repo}:%"])
 
@@ -492,7 +494,7 @@ PLANTED_FLAKE = "planted::flake-failure"
 
 
 def _form_pair(conn, sha, second_failure):
-    """Form the only pair the built store admits: node A claims,
+    """Form a shadow pair: node A claims,
     its lease expires, node B (trusted fixture) re-claims and
     completes accepted; A completes late and files as shadow —
     a shadow-pair (agreements.kind names the shape). Returns
@@ -547,27 +549,7 @@ def class8(conn, cfg, surface):
     cfg_repo = dict(cfg["repos"][0])
     cfg_repo["name"] = REPO
 
-    # ---- the bound, proven by probe (a gap witness, not a
-    # class pass): a §7 verification item cannot be enqueued
-    refused = False
-    try:
-        with conn.transaction():
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO work(repo, sha, ref_label, kind, "
-                    "suite_profile_hash, enqueued_by) VALUES "
-                    "(%s, %s, 'main', 'verification', %s, "
-                    "'fault-suite')",
-                    [REPO, "fs8-probe-" + "0" * 30, PROFILE])
-    except Exception as e:
-        refused = "work_kind_check" in str(e)
-    check("8.8 BOUND (gap witness): a §7 verification work item "
-          "is refused by the work table's CHECK constraint — "
-          "the verification-claim route is not built",
-          refused, kind="gap-witness")
-
-    # ---- the pair, formed by the only route the built store
-    # admits (shadow-pair), carrying the planted disagreement
+    # ---- a shadow pair carrying the planted disagreement
     sha = "fs8-" + "ab" * 19
     acc, shd = _form_pair(conn, sha, PLANTED_ENV)
     check("8.8 the pair forms: an accepted record and a "
@@ -618,7 +600,7 @@ def class8(conn, cfg, surface):
 
     # ---- isolation re-runs: §7's classification INPUTS, both
     # branches (stubbed re-runs, labeled; the classification
-    # ACT is the gap witnessed below)
+    # act itself is not exercised here)
     ISO_RERUNS[("fs8-env", sha)] = set(BASE_SET) | {PLANTED_ENV}
     ISO_RERUNS[("fs8-trusted", sha)] = set(BASE_SET)
     both_repro = (_iso_reproduces("fs8-env", sha, _fs(shd))
@@ -639,23 +621,84 @@ def class8(conn, cfg, surface):
           "side reproduces its own (stubbed re-runs — inputs)",
           flake_side and acc_f is not None and shd_f is not None)
 
-    # ---- the gap, witnessed in the record: no protocol act
-    # wrote an agreement row or opened a divergence case
+    # ---- a shadow pair is not a verification: forming and
+    # posting it wrote no agreement and opened no case
+    check("8.8 the shadow pair alone writes no agreement row and "
+          "opens no divergence case",
+          _agreements(conn) == [] and _cases(conn) == [],
+          f"agreements={len(_agreements(conn))} "
+          f"cases={len(_cases(conn))}")
+    verification(conn)
+
+
+def _agreements(conn):
     with conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) AS n FROM agreements "
-                    "WHERE repo=%s", [REPO])
-        n_agree = cur.fetchone()["n"]
-        cur.execute("SELECT COUNT(*) AS n FROM events "
-                    "WHERE kind LIKE '%divergence%'")
-        n_div = cur.fetchone()["n"]
-    check("8.8 GAP (gap witness): no agreement row and no "
-          "divergence case was written by any protocol act — "
-          "the §7 case machinery (case, classification record, "
-          "streak reset / demotion clock / portability filing) "
-          "is not built",
-          n_agree == 0 and n_div == 0,
-          f"agreements={n_agree} divergence_events={n_div}",
-          kind="gap-witness")
+        cur.execute("SELECT * FROM agreements WHERE repo=%s ORDER BY id",
+                    [REPO])
+        return cur.fetchall()
+
+
+def _cases(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM events WHERE kind='divergence_case' "
+                    "AND payload->>'repo'=%s", [REPO])
+        return cur.fetchall()
+
+
+def verification(conn):
+    """The verification route (step 4). Until it was built, this
+    class held two gap witnesses saying it was not."""
+    sha, fresh = "fs8v-" + "ef" * 17, "fs8g-" + "01" * 17
+    enqueue(conn, REPO, sha, "fault-suite")
+    c = store.claim(conn, node_id="fs8-trusted", repo=REPO)
+    check("8.8 no verification item before a first result stands",
+          store.enqueue_verification(conn, repo=REPO, sha=sha,
+                                     enqueued_by="fault-suite") is None)
+    store.complete(conn, node_id="fs8-trusted", repo=REPO, sha=sha,
+                   claim_epoch=c["claim_epoch"], verdict="GREEN",
+                   failure_set=list(BASE_SET), counts={},
+                   report_md="fault-suite: first result", kind="run")
+    added = [store.enqueue_verification(conn, repo=REPO, sha=sha,
+                                        enqueued_by="fault-suite")
+             for _ in range(2)]
+    check("8.8 a verification item is admitted beside the gate row, "
+          "once", added == [True, False], f"added={added}")
+    own = store.claim(conn, node_id="fs8-trusted", repo=REPO)
+    check("8.8 the node that made the first result cannot verify it",
+          own is None, f"claim={own}")
+    enqueue(conn, REPO, fresh, "fault-suite")
+    order = [store.claim(conn, node_id="fs8-env", repo=REPO)
+             for _ in range(2)]
+    check("8.8 fresh gate work is claimed before an older "
+          "verification item",
+          [(o or {}).get("kind") for o in order]
+          == ["main", "verification"], f"order={order}")
+    v = order[1]
+    if v:
+        store.complete(conn, node_id="fs8-env", repo=REPO, sha=sha,
+                       claim_epoch=v["claim_epoch"], verdict="RED",
+                       failure_set=list(BASE_SET) + [PLANTED_ENV],
+                       counts={}, report_md="fault-suite: verifier",
+                       kind="verification", work_kind="verification")
+    for _ in range(2):
+        store.record_agreement(conn, repo=REPO, sha=sha,
+                               recorded_by="fault-suite")
+    rows, cases = _agreements(conn), _cases(conn)
+    check("8.8 a disagreeing verification is recorded once as a "
+          "disagreement",
+          [(r["sha"], r["agree"]) for r in rows] == [(sha, False)],
+          f"rows={[(r['sha'], r['agree']) for r in rows]}")
+    case = _fs(cases[0], "payload") if len(cases) == 1 else {}
+    check("8.8 and opens one divergence case naming exactly the "
+          "disputed test",
+          case.get("disputed") == [PLANTED_ENV],
+          f"cases={len(cases)} disputed={case.get('disputed')}")
+    gov = store.completion(conn, REPO, sha)
+    check("8.8 the gate verdict stays the first result's, not the "
+          "verifier's",
+          gov is not None and gov["node_id"] == "fs8-trusted"
+          and gov["verdict"] == "GREEN",
+          f"governing={gov and (gov['node_id'], gov['verdict'])}")
 
 
 # ================================================================ main
@@ -689,11 +732,8 @@ def main():
     check("suite made zero GitHub calls (guard never reached)",
           GH_REACHED["n"] == 0, f"reached={GH_REACHED['n']}")
     failed = [r for r in RESULTS if not r["ok"]]
-    proofs = [r for r in RESULTS if r["kind"] == "proof"]
     print(f"\nfault suite: {len(RESULTS) - len(failed)}/"
-          f"{len(RESULTS)} checks PASS "
-          f"({len(proofs)} proof checks, "
-          f"{len(RESULTS) - len(proofs)} gap witnesses)")
+          f"{len(RESULTS)} checks PASS")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "results.json").write_text(json.dumps(
         {"checks": RESULTS,

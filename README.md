@@ -75,11 +75,17 @@ python tools/gates.py
 ```
 
 runs the whole-tree secret scan, the tree validation, and the
-test suites. The mesh fault suite (`mesh/fault_suite.py`) needs a
-throwaway Postgres store: set `HOLOCI_MESH_TEST_DSN` and the test
-leg runs it; without one it reports itself skipped. The suite
-refuses any database whose name does not mark it as a shadow — it
-is built to be run against stores you can throw away.
+test suites. It ends in one of three answers: GREEN (exit 0) means
+every check ran and passed, RED (exit 1) means something failed, and
+INCOMPLETE (exit 3) means nothing failed but some tests did not run.
+INCOMPLETE is not a pass.
+
+The three mesh suites need Postgres. If its server programs are
+installed, the tests start a private throwaway server and remove it
+afterwards. To use another server, name a throwaway store on it in
+`HOLOCI_MESH_TEST_DSN`: the database name must contain "shadow", and
+the user must be allowed to create databases and roles. Without
+either, the gates end INCOMPLETE.
 
 ## Design notes
 
