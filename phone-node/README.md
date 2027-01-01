@@ -28,11 +28,18 @@ been installed, enrolled, or connected to a live store.
 1. Install on the phone: Python, the pure-Python `psycopg`, and Termux's
    `libpq` (the ready-made `psycopg[binary]` has no Android build).
 2. Run `phone_role.sql` on the store, enroll the node (`kind` baby, its own
-   project name, `ring_target`, `store_role`), and issue its login.
-3. Point the center's ring setting at it as the target's voice.
+   project name, `ring_target`), add its `watcher_logins` row, and issue its
+   login. Leave `nodes.store_role` empty: it is for the checker's login.
+3. Point the center's ring setting at it as the target's voice. The ring
+   already gives some targets to a baby that isn't built yet. Then the phone
+   is a stand-in, and hands the voice back when that baby arrives.
+
+It only makes outgoing connections, so nothing needs to reach the phone.
 
 ## Known limits
 
+- When the phone sleeps or loses signal for 10 minutes, the center shows it
+  as silent, which is a red. That is the center's rule for every baby.
 - A phone and a home server may share one internet connection.
 - A fault between the phone's carrier and the target's host, with the
   control address still answering, reads as the target failing.

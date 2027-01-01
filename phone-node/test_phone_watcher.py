@@ -101,16 +101,18 @@ def base(tmp_path_factory):
 @pytest.fixture
 def db(base, monkeypatch):
     with psycopg.connect(base, autocommit=True, row_factory=dict_row) as c:
-        c.execute("TRUNCATE events, nodes CASCADE")
+        c.execute("TRUNCATE events, nodes, watcher_logins CASCADE")
         for node, prof, role in [
                 ("baby-ride-1", {"kind": "baby", "project": RIDE}, None),
                 ("example-1", {"kind": "suite"}, "node_example_1"),
                 ("phone-1", {"kind": "baby", "project": PHONE,
-                             "ring_target": RIDE}, ROLE)]:
+                             "ring_target": RIDE}, None)]:
             c.execute("INSERT INTO nodes(node_id, class, enrolled_by, status, "
                       "suite_profile, store_role, tenant_id) VALUES "
                       "(%s, 'house', 'test', 'advisory', %s, %s, 'example')",
                       [node, json.dumps(prof), role])
+        c.execute("INSERT INTO watcher_logins VALUES (%s, 'phone-1', %s)",
+                  [ROLE, RIDE])
         monkeypatch.setenv("HOLOCI_MESH_DSN", make_conninfo(
             base, user=ROLE, password=LOGIN_WORD))
         yield c
@@ -370,6 +372,24 @@ def test_why_the_narrow_login_exists(db, base):
         c.execute("UPDATE nodes SET status='trusted' WHERE node_id='example-1'")
     assert db.execute("SELECT status FROM nodes WHERE node_id='example-1'"
                       ).fetchone()["status"] == "trusted"
+
+
+@needs_store
+def test_the_checker_can_get_its_own_login_later(db, sites):
+    """Same enrollment, second login: the watcher is not disturbed, and
+    its own reach does not grow."""
+    db.execute("UPDATE nodes SET store_role='node_example_1' "
+               "WHERE node_id='phone-1'")
+    assert watcher(sites).crosscheck() == "filed all_ok=True"
+    assert filed(db)[0]["node_id"] == "phone-1"
+    with as_phone() as c, pytest.raises(psycopg.errors.InsufficientPrivilege):
+        c.execute("SELECT * FROM work")
+
+
+@needs_store
+def test_a_login_with_no_row_is_nobody(db, sites):
+    db.execute("DELETE FROM watcher_logins")
+    assert watcher(sites).heartbeat() is None
 
 
 # ---- privacy

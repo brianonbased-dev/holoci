@@ -4,8 +4,10 @@
 -- that cannot log in. Issuing its login is a separate custody act, and
 -- no credential belongs in this file.
 --
--- Who is calling is read from the login itself (session_user matched to
--- nodes.store_role), never from what the caller says. The role gets no
+-- Who is calling is read from the login itself (session_user looked up in
+-- watcher_logins), never from what the caller says. nodes.store_role is
+-- left free: the checker stage gets its own, wider login under the same
+-- enrollment, and neither login changes the other. The role gets no
 -- table grant and joins no tenant group, so a stolen phone login cannot
 -- promote itself, touch another node, read the mesh or take a lease.
 
@@ -17,12 +19,23 @@ BEGIN
 END $$;
 ALTER ROLE phone_watcher_1 SET statement_timeout = '15s';
 
+-- One row per watcher login, written by the operator at enrollment.
+-- Nobody else is granted anything on it.
+CREATE TABLE IF NOT EXISTS public.watcher_logins (
+  role_name   text PRIMARY KEY,
+  node_id     text NOT NULL REFERENCES public.nodes(node_id),
+  ring_target text NOT NULL
+);
+REVOKE ALL ON public.watcher_logins FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.phone_heartbeat() RETURNS timestamptz
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE n int;
 BEGIN
-  UPDATE public.nodes SET last_seen = clock_timestamp()
-   WHERE store_role = session_user AND status IN ('advisory', 'trusted');
+  UPDATE public.nodes n SET last_seen = clock_timestamp()
+    FROM public.watcher_logins l
+   WHERE l.role_name = session_user AND n.node_id = l.node_id
+     AND n.status IN ('advisory', 'trusted');
   GET DIAGNOSTICS n = ROW_COUNT;
   IF n <> 1 THEN RAISE EXCEPTION 'this login is not one active node'; END IF;
   RETURN clock_timestamp();
@@ -34,14 +47,15 @@ CREATE OR REPLACE FUNCTION public.phone_file_report(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_variable
 DECLARE
-  me public.nodes%ROWTYPE;
+  me public.watcher_logins%ROWTYPE;
   new_id bigint;
   held interval := clock_timestamp() - started;
 BEGIN
   -- the row lock also makes the spacing rule below hold under races
-  SELECT * INTO me FROM public.nodes n
-   WHERE n.store_role = session_user AND n.status IN ('advisory', 'trusted')
-   FOR UPDATE;
+  SELECT l.* INTO me FROM public.watcher_logins l
+    JOIN public.nodes n ON n.node_id = l.node_id
+   WHERE l.role_name = session_user AND n.status IN ('advisory', 'trusted')
+   FOR UPDATE OF n;
   IF NOT FOUND THEN RAISE EXCEPTION 'this login is not an active node'; END IF;
 
   IF kind IS NULL OR kind NOT IN ('baby_report', 'baby_crosscheck') THEN
@@ -71,7 +85,7 @@ BEGIN
   -- it may speak only about the project it was enrolled to watch
   IF (payload->>'target_project') IS DISTINCT FROM
      (CASE WHEN kind = 'baby_crosscheck'
-           THEN me.suite_profile->>'ring_target' END)
+           THEN me.ring_target END)
      OR (kind = 'baby_crosscheck' AND payload->>'target_project' IS NULL) THEN
     RAISE EXCEPTION 'target project not allowed';
   END IF;
