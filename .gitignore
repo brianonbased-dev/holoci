@@ -8,6 +8,9 @@ stall-alert.json
 pending-death.json
 cured-deaths.jsonl
 config.json
+phone-settings.json
+watcher.log
+watcher.lock
 config.*.json
 !config.example.json
 reports/
