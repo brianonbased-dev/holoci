@@ -34,6 +34,15 @@ The verdict is posted as a commit status under one context name.
 Reports are committed to a reports branch by a writer that can
 commit files and open pull requests but never merges.
 
+A suite runs a pull request's own code, so it is kept away from the
+gate's credentials (`suite_env.py`): an allowlisted environment, a
+gate process whose `/proc` entries are sealed, and an unprivileged
+user whenever the gate runs as root. If that cannot be set up the
+suite is not run and the head is ungradeable. A head from a fork is
+refused outright. Not covered: files readable by the gate's own user
+when it is not root, network access, and processes a suite leaves
+running.
+
 Two disciplines wrap every GitHub call the daemon makes:
 
 - **The pause gate.** A marker file (`PAUSED.json`) stops all

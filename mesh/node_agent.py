@@ -117,7 +117,7 @@ class Discoverer:
         prs = holoci.gh(
             "GET", f"/repos/{slug}/pulls?state=open&per_page=100",
             conditional=True) or []
-        enqueued, skipped_report_only = [], []
+        enqueued, skipped_report_only, refused_forks = [], [], []
         if (not store.has_result(conn, name, main_sha)
                 and store.work_row(conn, name, main_sha) is None):
             files = holoci.commit_files(slug, main_sha)
@@ -152,13 +152,16 @@ class Discoverer:
                         {"repo": name, "sha": head, "files": files},
                         node_id=self.node_id)
                     enqueued.append((head, "docs-skip"))
+            elif holoci.from_fork(pr, slug):
+                refused_forks.append(head)   # never run, no work row
             elif store.enqueue(conn, repo=name, sha=head,
                                ref_label=label, kind="pr",
                                suite_profile_hash=ph,
                                enqueued_by=self.node_id):
                 enqueued.append((head, "pr"))
         outcome = {"main_sha": main_sha, "enqueued": enqueued,
-                   "skipped_report_only": skipped_report_only}
+                   "skipped_report_only": skipped_report_only,
+                   "refused_forks": refused_forks}
         if audit and self.audit_state_path is not None:
             outcome["audit"] = self._audit(main_sha)
         return outcome

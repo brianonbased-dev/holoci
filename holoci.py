@@ -71,6 +71,7 @@ _HERE = Path(__file__).parent
 for _d in ("broker", "repair"):
     sys.path.insert(0, str(_HERE / _d))
 import gh_broker as gb  # noqa: E402
+import suite_env  # noqa: E402
 import tmpdir_preflight as tp  # noqa: E402
 from repeat_failure import RepeatFailure  # noqa: E402
 
@@ -291,14 +292,17 @@ def run_suite(suite, tree_dir, python, timeout):
     Bound: the tests run in the same process as pytest, so code that
     forges pytest's own output is outside what this can catch."""
     cmd = [python, "-m", "pytest", *suite["paths"], *PYTEST_PINS]
-    env = dict(os.environ, PYTHONPATH=str(tree_dir))
+    refused = {"name": suite["name"], "status": "ERROR", "rc": None,
+               "failed_ids": [], "counts": {}}
     try:
-        p = subprocess.run(cmd, cwd=tree_dir, env=env, capture_output=True,
-                           text=True, timeout=timeout)
+        with suite_env.isolated(tree_dir, python, suite.get("env")) as iso:
+            p = subprocess.run(cmd, cwd=tree_dir, capture_output=True,
+                               text=True, timeout=timeout, **iso)
         rc = p.returncode
     except subprocess.TimeoutExpired:
-        return {"name": suite["name"], "status": "ERROR", "rc": None,
-                "failed_ids": [], "counts": {}, "note": f"timeout after {timeout}s"}
+        return {**refused, "note": f"timeout after {timeout}s"}
+    except suite_env.SuiteRefused as e:
+        return {**refused, "note": f"not run: {e}"}
     listed = [m.group(1).strip() for m in FAILED_RE.finditer(p.stdout)]
     failed = sorted(set(listed))
     closing = CLOSING_RE.findall(p.stdout)
@@ -692,6 +696,15 @@ def is_docs_only(filenames):
     return True
 
 
+def from_fork(pr, slug):
+    """True unless the PR's head lives in the gated repo itself. Its
+    author needed write access to put it there; a fork's author needed
+    none, so a fork's code is never run. A head repo that is missing
+    or deleted counts as a fork."""
+    repo = (pr.get("head") or {}).get("repo") or {}
+    return str(repo.get("full_name") or "").lower() != slug.lower()
+
+
 def pr_files(slug, number):
     """All filenames in a PR's diff (paginated)."""
     out, page = [], 1
@@ -850,7 +863,12 @@ def poll_repo(cfg, cfg_repo, state):
             queue.append((main_sha, cfg_repo["branch"]))
     for pr in prs:
         head = pr["head"]["sha"]
-        if head not in rs["seen"]:
+        fork = from_fork(pr, slug)
+        seen = rs["seen"].get(head)
+        # A refused fork head is graded once the same commit is
+        # offered from the gated repo itself.
+        if seen is None or (seen.get("verdict") == "refused-fork"
+                            and not fork):
             label = f"PR #{pr['number']} ({pr['head']['ref']})"
             if is_docs_only(pr_files(slug, pr["number"])):
                 post_status(cfg_repo, head, "GREEN",
@@ -860,6 +878,16 @@ def poll_repo(cfg, cfg_repo, state):
                                     "ref": label, "at": now_iso()}
                 rs.setdefault("events", []).append(
                     {"type": "skipped-docs-only", "sha": head,
+                     "ref": label, "at": now_iso()})
+                continue
+            if fork:
+                post_status(cfg_repo, head, "RED",
+                            "not run: the code comes from a fork; push the "
+                            "commit to this repo's own branch to grade it")
+                rs["seen"][head] = {"verdict": "refused-fork",
+                                    "ref": label, "at": now_iso()}
+                rs.setdefault("events", []).append(
+                    {"type": "refused-fork", "sha": head,
                      "ref": label, "at": now_iso()})
                 continue
             queue.append((head, label))

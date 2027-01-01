@@ -29,6 +29,11 @@ def _isolate_broker(tmp_path, monkeypatch):
     monkeypatch.setattr(tp, "TMPDIR_FLOOR_BYTES", 1024)
     monkeypatch.setattr(tp, "WORKSPACE_FLOOR_BYTES", 1024)
     monkeypatch.setattr(tp, "SYSTEM_TMP_FLOOR_BYTES", 1024)
+    # A root gate runs suites as an unprivileged user (suite_env.py);
+    # pytest's own temp folders are 0700, so let that user through.
+    if os.geteuid() == 0:
+        for d in (tmp_path, *list(tmp_path.parents)[:2]):
+            d.chmod(d.stat().st_mode | 0o011)
     holoci._broker_state.update(key=None, broker=None, cache=None)
     holoci._preflight_state.update(done=False, result=None)
     yield

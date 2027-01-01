@@ -31,6 +31,8 @@ same failure class.
 - `github_guard.py`, `github_pause_gate.py`, `pause_gate.py`,
   `github_refresh_fence.py` — the pause and scope discipline every
   GitHub call passes before it reaches the wire.
+- `suite_env.py` — what the code under test may see: its
+  environment, its user, and the sealed gate process.
 - `broker/` — the quota broker (`gh_broker.py`): one ledgered,
   throttled route for GitHub calls with a shared call budget, plus
   `installation_view.py`, the read-only token-scope inventory.
@@ -60,7 +62,15 @@ same failure class.
    and save the failure set as the baseline file.
 3. Install with `install.sh` (systemd), or run
    `python3 holoci.py --daemon --config config.json` directly.
-4. Every GitHub call the daemon makes passes the pause gate and
+4. Keep the gate's credentials away from the code it tests. Run as
+   root, the gate runs every suite as `HOLOCI_SUITE_USER` (default
+   `nobody`); that user must be able to reach `runs_dir` and the
+   configured Python, or the run is ungradeable. Run as a normal
+   user, give the gate a machine user of its own: suites share it
+   and can read any file it can. Suites get a short allowlist of
+   environment variables; name anything else one needs in its
+   config `env` block. Pull requests from forks are never run.
+5. Every GitHub call the daemon makes passes the pause gate and
    the broker first. A `PAUSED.json` marker beside the daemon stops
    all of it — that is the first thing to reach for, not the last.
 
