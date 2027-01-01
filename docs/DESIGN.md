@@ -18,6 +18,18 @@ absolute:
 - a run that cannot be graded (checkout failed, suite errored, the
   baseline unreadable) → reported as ungradeable, never as green.
 
+Ungradeable posts as RED with the reason first in the status. Exit
+code 0 is not enough for GREEN: every suite must finish, at least one
+of its tests must pass or fail, and every counted failure must be
+listed by name. Setup errors, teardown errors, and failed subtests
+count as failures. A fix registry or revert check that could not be
+read, or a Python file left out of the checkout for its size, also
+makes a run ungradeable. A repo that has no fix registry is graded
+without that leg.
+
+What this does not catch: tests that were deleted, or some (not all)
+tests newly skipped, and code under test that forges pytest's output.
+
 The verdict is posted as a commit status under one context name.
 Reports are committed to a reports branch by a writer that can
 commit files and open pull requests but never merges.

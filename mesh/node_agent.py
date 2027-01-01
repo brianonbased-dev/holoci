@@ -269,7 +269,6 @@ class Runner:
         new_failures = [f for f in all_failed if f not in baseline_ids]
         still = [f for f in all_failed if f in baseline_ids]
         gone = sorted(baseline_ids - set(all_failed))
-        errored = [s for s in suites if s["status"] == "ERROR"]
         reg = self._registry_leg(sha, ref_label, run_dir)
         # Step 4 (§6, BUILD-4's reading): the node's own
         # calibration-proven delta comes out of the new-failure
@@ -283,14 +282,17 @@ class Runner:
         delta_applied = sorted(delta & set(all_failed))
         adjusted_new = [f for f in new_failures if f not in delta]
         new_full = adjusted_new + reg["failures"]
-        verdict = "RED" if (new_full or errored) else "GREEN"
+        ungradeable = holoci.ungradeable_reasons(suites, reg, skipped)
+        verdict = "RED" if (new_full or ungradeable) else "GREEN"
         report = holoci.render_report(
             name, sha, ref_label, verdict, suites, baseline, new_full,
-            still, gone, str(run_dir), registry=reg)
+            still, gone, str(run_dir), registry=reg,
+            ungradeable=ungradeable)
         counts = {s["name"]: s["counts"] for s in suites}
         counts["delta_applied"] = delta_applied
         counts["raw_new_failures"] = len(new_failures) + len(reg["failures"])
         counts["adjusted_new_failures"] = len(new_full)
+        counts["ungradeable"] = ungradeable
         if self.extra_counts:
             counts.update(self.extra_counts)
         return {
@@ -311,7 +313,7 @@ class Runner:
             return holoci.registry_leg(self.cfg, self.cfg_repo, sha,
                                        ref_label, run_dir)
         orig = holoci.load_registry
-        holoci.load_registry = lambda slug: self.registry_override
+        holoci.load_registry = lambda *a: self.registry_override
         try:
             return holoci.registry_leg(self.cfg, self.cfg_repo, sha,
                                        ref_label, run_dir)
