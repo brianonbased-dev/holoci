@@ -42,6 +42,8 @@ Usage:
   holoci.py --config config.json --once          (one poll cycle)
   holoci.py --config config.json --run-sha SHA [--ref-label TEXT]
               [--repo NAME]                      (single run, now)
+  holoci.py --config config.json --lower-floor REASON --repo NAME
+              (accept what main last ran as the new test-count floor)
 """
 import argparse
 import hashlib
@@ -71,6 +73,7 @@ _HERE = Path(__file__).parent
 for _d in ("broker", "repair"):
     sys.path.insert(0, str(_HERE / _d))
 import gh_broker as gb  # noqa: E402
+import count_floor  # noqa: E402
 import suite_env  # noqa: E402
 import tmpdir_preflight as tp  # noqa: E402
 from repeat_failure import RepeatFailure  # noqa: E402
@@ -267,16 +270,17 @@ def _cached_blob(slug, sha):
 
 FAILED_RE = re.compile(
     r"^(?:FAILED|ERROR|SUBFAILED.*?(?= \S+::)) (.+?)(?: - .*)?$", re.M)
+PASSED_RE = re.compile(r"^PASSED (.+?)$", re.M)
 SUMMARY_RE = re.compile(r"(\d+) (failed|passed|skipped|errors?|deselected)")
 # pytest's closing line ("3 passed, 1 skipped in 0.12s"). It is
 # printed only when a session runs to its end.
 CLOSING_RE = re.compile(
     r"^(?:=+ )?(\d+ [a-z]+[^\n]*?) in \d[\d.]*s\b[^\n]*$", re.M)
 # Pinned on the command line so the tree under test cannot change
-# them from its own addopts: every failure and error is listed, the
+# them from its own addopts: every pass, failure and error is listed, the
 # closing line is printed, and the run never stops at the first
 # failure (a baseline failure would otherwise hide every later one).
-PYTEST_PINS = ["--verbosity=-1", "-rfE", "--maxfail=0", "--color=no",
+PYTEST_PINS = ["--verbosity=-1", "-rfEp", "--maxfail=0", "--color=no",
                "--tb=no", "-p", "no:cacheprovider"]
 
 
@@ -310,6 +314,10 @@ def run_suite(suite, tree_dir, python, timeout):
     for n, kind in SUMMARY_RE.findall(closing[-1] if closing else ""):
         counts[kind.rstrip("s")] = counts.get(kind.rstrip("s"), 0) + int(n)
     n_bad = counts.get("failed", 0) + counts.get("error", 0)
+    # By name, not from the closing line: that counts a failed subtest
+    # or teardown on top of its test, so repairs would look like losses.
+    counts["ran"] = len(set(failed) | {
+        m.strip() for m in PASSED_RE.findall(p.stdout)})
     note = ""
     if rc not in (0, 1):
         note = f"pytest exit code {rc}"
@@ -365,9 +373,21 @@ def file_report(cfg, cfg_repo, rel_name, content):
     return "written"
 
 
+NOT_JUDGED = "NOT JUDGED"
+DOCS_ONLY_NOTE = (f"{NOT_JUDGED}: only documents changed, so no test ran. "
+                  "This is not a pass.")
+
+
+def status_state(verdict):
+    """GitHub's word for a verdict. NOT JUDGED is "pending": the one
+    state that is neither a pass nor a failure."""
+    return {"GREEN": "success", NOT_JUDGED: "pending"}.get(
+        verdict, "failure")
+
+
 def post_status(cfg_repo, sha, verdict, description):
     slug = cfg_repo["slug"]
-    state = "success" if verdict == "GREEN" else "failure"
+    state = status_state(verdict)
     return gh_or_none("POST", f"/repos/{slug}/statuses/{sha}",
                       {"state": state, "context": cfg_repo["status_context"],
                        "description": description[:140]},
@@ -376,7 +396,7 @@ def post_status(cfg_repo, sha, verdict, description):
 
 def render_report(repo_name, sha, ref_label, verdict, suites, baseline,
                   new_failures, still_failing, no_longer_failing, run_dir,
-                  registry=None, ungradeable=()):
+                  registry=None, ungradeable=(), below_floor=()):
     lines = [f"# HoloCI — {repo_name} — {verdict}",
              "",
              f"- sha: `{sha}`",
@@ -404,6 +424,10 @@ def render_report(repo_name, sha, ref_label, verdict, suites, baseline,
         lines += ["## Ungradeable", "",
                   "This run cannot be called green:", ""]
         lines += [f"- {r}" for r in ungradeable]
+        lines.append("")
+    if below_floor:
+        lines += ["## Fewer tests than the floor", ""]
+        lines += [f"- {r}" for r in below_floor]
         lines.append("")
     if new_failures:
         lines += ["## New failures (not in baseline)", ""]
@@ -629,10 +653,14 @@ def run_once(cfg, cfg_repo, sha, ref_label, state):
     reg = registry_leg(cfg, cfg_repo, sha, ref_label, run_dir)
     new_failures = new_failures + reg["failures"]
     ungradeable = ungradeable_reasons(suites, reg, skipped)
-    verdict = "RED" if (new_failures or ungradeable) else "GREEN"
+    rs = state.repo(name)
+    is_main = ref_label == cfg_repo["branch"]
+    below = count_floor.shortfalls(suites, count_floor.of(rs), is_main)
+    verdict = "RED" if (new_failures or ungradeable or below) else "GREEN"
     report = render_report(name, sha, ref_label, verdict, suites, baseline,
                            new_failures, still, gone, str(run_dir),
-                           registry=reg, ungradeable=ungradeable)
+                           registry=reg, ungradeable=ungradeable,
+                           below_floor=below)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     rname = f"{stamp}-{sha[:10]}-{verdict.lower()}.md"
     rdir = reports_dir(cfg, cfg_repo)
@@ -642,19 +670,26 @@ def run_once(cfg, cfg_repo, sha, ref_label, state):
         f"{s['name']} {s['counts'].get('passed', 0)}p/{len(s['failed_ids'])}f"
         for s in suites)
     desc = f"{verdict}: {summary}; {len(new_failures)} new vs baseline"
-    if ungradeable:   # ahead of the counts: the status is cut at 140
+    if below:   # ahead of the counts: the status is cut at 140
+        desc = (f"{verdict}: fewer tests than the floor ({below[0]}); "
+                f"{len(new_failures)} new vs baseline; {summary}")
+    if ungradeable:
         desc = (f"{verdict}: ungradeable ({ungradeable[0]}); "
                 f"{len(new_failures)} new vs baseline; {summary}")
     post_status(cfg_repo, sha, verdict, desc)
-    rs = state.repo(name)
+    if is_main:
+        count_floor.learn(rs, sha, suites, now_iso())
     rs["seen"][sha] = {"verdict": verdict, "ref": ref_label, "at": now_iso(),
                        "report": rpath, "filed": filed}
+    if below:   # graded again once the floor is changed
+        rs["seen"][sha]["floor_rev"] = rs.get("floor_rev", 0)
     rs["last_run_sha"] = sha
     rs["last_verdict"] = verdict
     rs["last_activity"] = rs["seen"][sha]["at"]
     state.save()
     return {"verdict": verdict, "report_path": rpath, "report_dir": str(rdir),
             "new_failures": new_failures, "ungradeable": ungradeable,
+            "below_floor": below,
             "suites": suites,
             "tree_files": n_files, "skipped_blobs": skipped}
 
@@ -670,7 +705,8 @@ def commit_files(slug, sha):
 
 # ------------------------------------------------------- the merge gate
 # The docs-only skip (approved design, 2026-12-07): a PR whose diff
-# is entirely documents earns its HoloCI status without a suite run.
+# is entirely documents is not run. Nothing was tested, so its status
+# is NOT JUDGED: neither green nor red, and never a pass.
 # The rule is EXTENSION-based, never directory-based — research/
 # holds .py and docs/ holds data, so a directory rule would lie.
 # A document is prose or an image: extensions that cannot execute,
@@ -706,27 +742,32 @@ def from_fork(pr, slug):
 
 
 def pr_files(slug, number):
-    """All filenames in a PR's diff (paginated)."""
+    """All filenames in a PR's diff (paginated). A renamed file
+    counts under both names: a.py renamed to a.md removes code."""
     out, page = [], 1
     while True:
         batch = gh("GET", f"/repos/{slug}/pulls/{number}/files"
                           f"?per_page=100&page={page}") or []
-        out.extend(f["filename"] for f in batch)
+        for f in batch:
+            out.append(f["filename"])
+            if f.get("previous_filename"):
+                out.append(f["previous_filename"])
         if len(batch) < 100:
             return out
         page += 1
 
 
-def audit_decision(status_state, comments):
+def audit_decision(status_state, comments, docs_only=False):
     """The break-glass audit's verdict for one merged PR: 'clean'
     when the head's HoloCI status was success at merge, or when a
-    BREAK-GLASS comment carries the reason; 'file' otherwise."""
+    BREAK-GLASS comment carries the reason; 'not-judged' when it
+    changed only documents; 'file' otherwise."""
     if status_state == "success":
         return "clean"
     for c in comments or []:
         if "BREAK-GLASS:" in (c.get("body") or ""):
             return "clean"
-    return "file"
+    return "not-judged" if docs_only else "file"
 
 
 def audit_merges(cfg, cfg_repo, state):
@@ -780,6 +821,15 @@ def audit_merges(cfg, cfg_repo, state):
             if mine and not mine[0].get("state"):
                 raise ValueError("HoloCI status carries no state")
             status_state = mine[0]["state"] if mine else None
+            # The status is a claim about the PR as it then was; its
+            # base may have moved since. Look at what was merged.
+            docs_only = False
+            if (status_state == "pending" and str(mine[0].get(
+                    "description")).startswith(NOT_JUDGED)):
+                files = pr_files(slug, pr["number"])
+                if not files:
+                    raise ValueError("file list unreadable")
+                docs_only = is_docs_only(files)
             comments = gh(
                 "GET", f"/repos/{slug}/issues/{pr['number']}/comments"
                        "?per_page=100")
@@ -801,7 +851,7 @@ def audit_merges(cfg, cfg_repo, state):
                   "next pass", file=sys.stderr)
             retry_owed.append({"pr": pr["number"], "reason": "unreadable"})
             continue
-        verdict = audit_decision(status_state, comments)
+        verdict = audit_decision(status_state, comments, docs_only)
         if verdict == "file":
             merge = pr.get("merge_commit_sha") or ""
             description = (
@@ -846,12 +896,18 @@ def poll_repo(cfg, cfg_repo, state):
     rs = state.repo(name)
     rs["last_poll"] = now_iso()
     rs["last_activity"] = rs["last_poll"]
+    count_floor.apply_request(state.path, name, rs, now_iso())
+    rev = rs.get("floor_rev", 0)
     main_sha = gh("GET", f"/repos/{slug}/git/ref/heads/{cfg_repo['branch']}",
                   conditional=True)["object"]["sha"]
     prs = gh("GET", f"/repos/{slug}/pulls?state=open&per_page=100",
              conditional=True) or []
     queue = []
-    if main_sha not in rs["seen"]:
+
+    def outdated(seen):   # below the floor, and the floor has changed
+        return "floor_rev" in seen and seen["floor_rev"] != rev
+
+    if main_sha not in rs["seen"] or outdated(rs["seen"][main_sha]):
         files = commit_files(slug, main_sha)
         report_dir = cfg_repo["report_dir"].rstrip("/") + "/"
         if files and all(f.startswith(report_dir) for f in files):
@@ -861,21 +917,34 @@ def poll_repo(cfg, cfg_repo, state):
                 {"type": "skipped-report-only", "sha": main_sha, "at": now_iso()})
         else:
             queue.append((main_sha, cfg_repo["branch"]))
+    # No floor yet for a configured suite: main sets it, so grade main
+    # even if it was seen before. Once per main head.
+    if (count_floor.missing(rs, [s["name"] for s in
+                                 cfg_repo.get("suites", [])])
+            and rs.get("floor_tried") != main_sha):
+        rs["floor_tried"] = main_sha
+        if not queue:
+            queue.append((main_sha, cfg_repo["branch"]))
     for pr in prs:
         head = pr["head"]["sha"]
         fork = from_fork(pr, slug)
+        # Docs-only is a fact about a PR and its base, not about the
+        # head: the same head can carry code in another PR.
+        as_pr = f"{pr['number']}:{(pr.get('base') or {}).get('ref')}"
         seen = rs["seen"].get(head)
         # A refused fork head is graded once the same commit is
         # offered from the gated repo itself.
-        if seen is None or (seen.get("verdict") == "refused-fork"
-                            and not fork):
+        if (seen is None or outdated(seen)
+                or (seen.get("verdict") == "refused-fork" and not fork)
+                or (seen.get("verdict") == "skipped-docs-only"
+                    and as_pr not in seen.get("prs", []))):
             label = f"PR #{pr['number']} ({pr['head']['ref']})"
             if is_docs_only(pr_files(slug, pr["number"])):
-                post_status(cfg_repo, head, "GREEN",
-                            "skipped: docs-only change set "
-                            "(file-list rule, 2026-12-07)")
-                rs["seen"][head] = {"verdict": "skipped-docs-only",
-                                    "ref": label, "at": now_iso()}
+                post_status(cfg_repo, head, NOT_JUDGED, DOCS_ONLY_NOTE)
+                rs["seen"][head] = {
+                    "verdict": "skipped-docs-only", "ref": label,
+                    "prs": (seen or {}).get("prs", []) + [as_pr],
+                    "at": now_iso()}
                 rs.setdefault("events", []).append(
                     {"type": "skipped-docs-only", "sha": head,
                      "ref": label, "at": now_iso()})
@@ -910,8 +979,21 @@ def main():
     ap.add_argument("--run-sha")
     ap.add_argument("--ref-label", default="manual")
     ap.add_argument("--repo")
+    ap.add_argument("--lower-floor", metavar="REASON")
     args = ap.parse_args()
     cfg = json.loads(Path(args.config).read_text())
+    if args.lower_floor is not None:
+        if args.repo not in [r["name"] for r in cfg["repos"]]:
+            raise SystemExit("HoloCI: --lower-floor needs --repo with a "
+                             "configured repo's name")
+        try:
+            note = count_floor.request_lowering(
+                cfg["state_path"], args.repo, args.lower_floor)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"HoloCI: floor not lowered: {e}")
+        print(json.dumps(note, indent=1))
+        print("The daemon applies this at its next poll.")
+        return
     if dc is None and not os.environ.get("HOLOCI_GITHUB_TOKEN"):
         # Fail at startup, with the fix named, instead of 401ing on the
         # first poll an hour into a Railway boot.

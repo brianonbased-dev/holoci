@@ -514,6 +514,62 @@ def get_baseline(conn, repo: str):
     return content, row["content_hash"]
 
 
+def _newest_main_run(conn, repo: str, branch: str):
+    """The newest gradeable run of main that carries its counts."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT id, sha, counts FROM results
+                WHERE repo=%s AND ref_label=%s AND kind='run'
+                  AND counts->'ungradeable' = '[]'::jsonb
+                ORDER BY id DESC LIMIT 1""", [repo, branch])
+        return cur.fetchone()
+
+
+def test_floor(conn, repo: str, branch: str) -> dict:
+    """The repo's test-count floor, {suite: tests}: the most each
+    suite has run on main, read from the results themselves, since
+    the last recorded lowering. A role that cannot read events does
+    not see a lowering and keeps the higher floor."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """SELECT payload FROM events WHERE kind='floor_lowered'
+                  AND payload->>'repo'=%s ORDER BY id DESC LIMIT 1""",
+            [repo])
+        row = cur.fetchone()
+        lowered = _as_dict(row["payload"]) if row else {}
+        cur.execute(
+            """SELECT s.key AS suite, max((s.value->>'ran')::int) AS n
+                 FROM results r, jsonb_each(r.counts) s
+                WHERE r.repo=%s AND r.ref_label=%s AND r.kind='run'
+                  AND r.id > %s
+                  AND r.counts->'ungradeable' = '[]'::jsonb
+                  AND s.value->>'ran' IS NOT NULL
+                GROUP BY s.key""",
+            [repo, branch, int(lowered.get("result_id", 0))])
+        floor = dict(lowered.get("to", {}))
+        for r in cur.fetchall():
+            floor[r["suite"]] = max(r["n"], floor.get(r["suite"], 0))
+    return floor
+
+
+def lower_floor(conn, *, repo: str, branch: str, by: str,
+                reason: str) -> dict:
+    """A recorded desk act: what main last ran becomes the floor."""
+    if not (by.strip() and reason.strip()):
+        raise ValueError("who and why are required")
+    run = _newest_main_run(conn, repo, branch)
+    if run is None:
+        raise ValueError(f"{repo}: no finished run of main is recorded")
+    payload = {"repo": repo, "by": by, "reason": reason,
+               "result_id": run["id"], "sha": run["sha"],
+               "from": test_floor(conn, repo, branch),
+               "to": {k: v["ran"] for k, v in
+                      _as_dict(run["counts"]).items()
+                      if isinstance(v, dict) and "ran" in v}}
+    record_event(conn, "floor_lowered", payload)
+    return payload
+
+
 def node_row(conn, node_id: str):
     with conn.cursor() as cur:
         cur.execute("SELECT * FROM nodes WHERE node_id=%s", [node_id])
@@ -611,9 +667,10 @@ def enqueue_verification(conn, *, repo: str, sha: str, enqueued_by: str):
     admits a verification item for it — a work row of kind
     'verification' beside the gate row. Returns True when this
     call enqueued, False when an item/result already stands,
-    None when no first result exists to verify."""
+    None when there is no judged first result to verify (a
+    docs-only head was never run)."""
     first = _first_result(conn, repo, sha)
-    if first is None:
+    if first is None or first["kind"] == "docs-skip":
         return None
     gate = work_row(conn, repo, sha)
     if work_row(conn, repo, sha, kind="verification") is not None:

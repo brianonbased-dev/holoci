@@ -4,7 +4,10 @@ HoloCI is a self-hosted CI gate. It polls GitHub for new
 pull-request heads on the repos you configure, runs each repo's own
 test suites, compares the failures against a recorded baseline, and
 posts the verdict back as a commit status — GREEN when a run adds
-no failures beyond the baseline, RED when it does. A run that
+no failures beyond the baseline, RED when it does or when it runs
+fewer tests than the repo's recorded floor. A pull request that only
+changes documents is NOT JUDGED: its status stays pending, because
+nothing was tested. A run that
 cannot be graded is reported as ungradeable, never rounded to
 green.
 
@@ -31,6 +34,8 @@ same failure class.
 - `github_guard.py`, `github_pause_gate.py`, `pause_gate.py`,
   `github_refresh_fence.py` — the pause and scope discipline every
   GitHub call passes before it reaches the wire.
+- `count_floor.py` — the test-count floor, shared by the daemon and
+  the mesh node.
 - `suite_env.py` — what the code under test may see: its
   environment, its user, and the sealed gate process.
 - `broker/` — the quota broker (`gh_broker.py`): one ledgered,
@@ -77,6 +82,12 @@ same failure class.
 Dependencies: the daemon and broker are stdlib-only. The mesh
 store client needs `psycopg`; the tests need `pytest`
 (`requirements.txt`).
+
+The first run of your main branch records how many tests each suite
+runs. From then on a run with fewer tests is RED. When you mean to
+have fewer, merge the change, let main be graded, then run
+`python3 holoci.py --config config.json --repo NAME --lower-floor
+"reason"`.
 
 ## Gates
 

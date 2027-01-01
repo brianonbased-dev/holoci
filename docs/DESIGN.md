@@ -27,8 +27,27 @@ read, or a Python file left out of the checkout for its size, also
 makes a run ungradeable. A repo that has no fix registry is graded
 without that leg.
 
-What this does not catch: tests that were deleted, or some (not all)
-tests newly skipped, and code under test that forges pytest's output.
+**The test-count floor** (`count_floor.py`). Each suite's floor is the
+most tests it has run on the main branch. A head that runs fewer is
+RED, so deleting or newly skipping a test shows. Skipped and
+expected-to-fail tests do not count as run. Only main raises the
+floor, and nothing lowers it by itself; main is held to it too. To
+accept a smaller suite, run `holoci.py --lower-floor "reason" --repo
+NAME`: the floor becomes what main last ran, the act is recorded, and
+the heads held back by the old floor are graded again. Until main has
+been graded once there is no floor, and no pull request is GREEN. The
+mesh node reads the same floor from main's results in the store
+(`store.test_floor`, `store.lower_floor`).
+
+**Documents only.** A pull request whose files are all documents is
+not run and is NOT JUDGED. Its status is "pending", the only GitHub
+state that is neither a pass nor a failure; where the status is a
+required check, GitHub keeps the merge button closed. The merge audit
+does not report such a merge, after checking again that only documents
+were merged.
+
+What this does not catch: a deleted test replaced by another in the
+same suite, and code under test that forges pytest's output.
 
 The verdict is posted as a commit status under one context name.
 Reports are committed to a reports branch by a writer that can

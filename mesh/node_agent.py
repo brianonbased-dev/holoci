@@ -50,6 +50,7 @@ sys.path.insert(0, str(MESH_DIR))
 sys.path.insert(0, str(HOLOCI_DIR))
 
 import store  # noqa: E402
+import count_floor  # noqa: E402
 import holoci  # noqa: E402
 import gh_broker as gb  # noqa: E402  (holoci put broker/ on sys.path)
 from init_store import suite_profile  # noqa: E402
@@ -286,16 +287,20 @@ class Runner:
         adjusted_new = [f for f in new_failures if f not in delta]
         new_full = adjusted_new + reg["failures"]
         ungradeable = holoci.ungradeable_reasons(suites, reg, skipped)
-        verdict = "RED" if (new_full or ungradeable) else "GREEN"
+        below = count_floor.shortfalls(
+            suites, store.test_floor(conn, name, cfg_repo["branch"]),
+            ref_label == cfg_repo["branch"])
+        verdict = "RED" if (new_full or ungradeable or below) else "GREEN"
         report = holoci.render_report(
             name, sha, ref_label, verdict, suites, baseline, new_full,
             still, gone, str(run_dir), registry=reg,
-            ungradeable=ungradeable)
+            ungradeable=ungradeable, below_floor=below)
         counts = {s["name"]: s["counts"] for s in suites}
         counts["delta_applied"] = delta_applied
         counts["raw_new_failures"] = len(new_failures) + len(reg["failures"])
         counts["adjusted_new_failures"] = len(new_full)
         counts["ungradeable"] = ungradeable
+        counts["below_floor"] = below
         if self.extra_counts:
             counts.update(self.extra_counts)
         return {
@@ -411,16 +416,16 @@ class Runner:
         lines = [f"# HoloCI — {repo} — docs-only skip", "",
                  f"- sha: `{sha}`", f"- ref: {work['ref_label']}",
                  f"- run (UTC): {now_iso()}",
-                 "- verdict: **GREEN** (docs-only change set, "
-                 "file-list rule 2026-12-07 — no suite run)", "",
+                 f"- verdict: **{holoci.NOT_JUDGED}** (only documents "
+                 "changed, so no test ran; this is not a pass)", "",
                  "## Files", ""]
         lines += [f"- `{f}`" for f in files] or ["- (file list not recorded)"]
         outcome = store.complete(
             conn, node_id=self.node_id, repo=repo, sha=sha,
-            claim_epoch=claim["claim_epoch"], verdict="GREEN",
+            claim_epoch=claim["claim_epoch"], verdict=holoci.NOT_JUDGED,
             failure_set=[], counts={},
             report_md="\n".join(lines) + "\n", kind="docs-skip")
-        return {"verdict": "GREEN", "complete_outcome": outcome,
+        return {"verdict": holoci.NOT_JUDGED, "complete_outcome": outcome,
                 "docs_skip_files": files}
 
 
@@ -462,8 +467,7 @@ class Poster:
 
     def _description(self, conn, comp):
         if comp["kind"] == "docs-skip":
-            return ("skipped: docs-only change set "
-                    "(file-list rule, 2026-12-07)")
+            return holoci.DOCS_ONLY_NOTE
         got = store.get_baseline(conn, comp["repo"])
         baseline_ids = set(got[0]["failed_ids"]) if got else set()
         failures = comp["failure_set"] or []
@@ -475,7 +479,11 @@ class Poster:
             counts = json.loads(counts)
         summary = "; ".join(
             f"{name} {c.get('passed', 0)}p/{c.get('failed', 0)}f"
-            for name, c in counts.items())
+            for name, c in counts.items() if isinstance(c, dict))
+        below = counts.get("below_floor")
+        if below:
+            return (f"{comp['verdict']}: fewer tests than the floor "
+                    f"({below[0]}); {n_new} new vs baseline; {summary}")
         return f"{comp['verdict']}: {summary}; {n_new} new vs baseline"
 
     def post_for(self, conn, repo, sha):
@@ -490,7 +498,7 @@ class Poster:
         comp = store.completion(conn, repo, sha)
         if comp is None:
             return {"outcome": "no-completion", "sha": sha}
-        expected = "success" if comp["verdict"] == "GREEN" else "failure"
+        expected = holoci.status_state(comp["verdict"])
         stood = self.standing_state(sha)  # RateLimitStop propagates
         if stood == expected:
             store.mark_posted(conn, node_id=self.node_id, repo=repo,

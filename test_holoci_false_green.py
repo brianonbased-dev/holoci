@@ -82,6 +82,7 @@ def grade(request, tmp_path, monkeypatch):
             monkeypatch.setattr(st, "get_baseline", lambda c, n: (base, "h"))
             monkeypatch.setattr(st, "node_row", lambda c, n: None)
             monkeypatch.setattr(st, "node_delta", lambda c, n: set())
+            monkeypatch.setattr(st, "test_floor", lambda c, n, b: {})
             out = node_agent.Runner(cfg, repo, "n1",
                                     tmp_path / "runs").compute(
                                         None, "a" * 40, ref)
